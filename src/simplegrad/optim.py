@@ -2,6 +2,7 @@ from numbers import Real
 
 import numpy as np
 
+from .memory import allocate_zeros, create_array, temporary_result
 from .tensor import Tensor
 
 
@@ -87,13 +88,134 @@ class Adam:
 
     def _initialize_state(self, parameter):
         """Create float32 moment buffers for one parameter on first use."""
+        first_moment, first_handle = allocate_zeros(
+            parameter.data.shape,
+            np.float32,
+            "optimizer_state",
+            "adam.exp_avg",
+        )
+        try:
+            second_moment, second_handle = allocate_zeros(
+                parameter.data.shape,
+                np.float32,
+                "optimizer_state",
+                "adam.exp_avg_sq",
+            )
+        except Exception:
+            first_handle.release()
+            raise
         state = {
             "step": 0,
-            "exp_avg": np.zeros_like(parameter.data, dtype=np.float32),
-            "exp_avg_sq": np.zeros_like(parameter.data, dtype=np.float32),
+            "exp_avg": first_moment,
+            "exp_avg_sq": second_moment,
+            "_handles": (first_handle, second_handle),
         }
         self.state[parameter] = state
         return state
+
+    def _update_parameter(
+        self,
+        parameter,
+        gradient,
+        beta1,
+        beta2,
+        one_minus_beta1,
+        one_minus_beta2,
+        learning_rate,
+        epsilon,
+    ):
+        """Apply one accounted Adam update using an effective gradient."""
+        state = self.state.get(parameter)
+        if state is None:
+            state = self._initialize_state(parameter)
+
+        state["step"] += 1
+        step = state["step"]
+        first_moment = state["exp_avg"]
+        second_moment = state["exp_avg_sq"]
+
+        # Update persistent moments in place to keep their allocation and
+        # identity stable across training steps.
+        first_moment *= beta1
+        with temporary_result(
+            parameter.data.shape,
+            np.float32,
+            "adam.first_moment_update",
+            lambda: one_minus_beta1 * gradient,
+        ) as first_update:
+            first_moment += first_update
+        del first_update
+        second_moment *= beta2
+        with temporary_result(
+            parameter.data.shape,
+            np.float32,
+            "adam.squared_gradient",
+            lambda: gradient * gradient,
+        ) as squared_gradient:
+            with temporary_result(
+                parameter.data.shape,
+                np.float32,
+                "adam.second_moment_update",
+                lambda: one_minus_beta2 * squared_gradient,
+            ) as second_update:
+                second_moment += second_update
+            del second_update
+        del squared_gradient
+
+        bias_correction1 = np.float32(1.0 - self.beta1**step)
+        bias_correction2 = np.float32(1.0 - self.beta2**step)
+        with temporary_result(
+            parameter.data.shape,
+            np.float32,
+            "adam.corrected_first",
+            lambda: first_moment / bias_correction1,
+        ) as corrected_first_moment:
+            with temporary_result(
+                parameter.data.shape,
+                np.float32,
+                "adam.corrected_second",
+                lambda: second_moment / bias_correction2,
+            ) as corrected_second_moment:
+                square_root, square_root_handle = create_array(
+                    parameter.data.shape,
+                    np.float32,
+                    "transient_other",
+                    "adam.square_root",
+                    lambda: np.sqrt(corrected_second_moment),
+                )
+                try:
+                    denominator, denominator_handle = create_array(
+                        parameter.data.shape,
+                        np.float32,
+                        "transient_other",
+                        "adam.denominator",
+                        lambda: square_root + epsilon,
+                    )
+                finally:
+                    square_root_handle.release()
+                    del square_root
+                try:
+                    with temporary_result(
+                        parameter.data.shape,
+                        np.float32,
+                        "adam.numerator",
+                        lambda: learning_rate * corrected_first_moment,
+                    ) as numerator:
+                        with temporary_result(
+                            parameter.data.shape,
+                            np.float32,
+                            "adam.update",
+                            lambda: numerator / denominator,
+                        ) as update:
+                            # Raw ndarray mutation is deliberately outside autograd.
+                            parameter.data[...] -= update
+                        del update
+                    del numerator
+                finally:
+                    denominator_handle.release()
+                    del denominator
+            del corrected_second_moment
+        del corrected_first_moment
 
     def step(self):
         """Update every parameter that currently has a gradient."""
@@ -122,30 +244,27 @@ class Adam:
             if weight_decay != 0:
                 # Match torch.optim.Adam: L2 decay participates in both moment
                 # estimates, while the user-visible gradient remains unchanged.
-                gradient = gradient + weight_decay * parameter.data
+                gradient, gradient_handle = create_array(
+                    parameter.data.shape,
+                    np.float32,
+                    "transient_other",
+                    "adam.weight_decay_gradient",
+                    lambda: gradient + weight_decay * parameter.data,
+                )
+            else:
+                gradient_handle = None
 
-            state = self.state.get(parameter)
-            if state is None:
-                state = self._initialize_state(parameter)
-
-            state["step"] += 1
-            step = state["step"]
-            first_moment = state["exp_avg"]
-            second_moment = state["exp_avg_sq"]
-
-            # Update persistent moments in place to keep their allocation and
-            # identity stable across training steps.
-            first_moment *= beta1
-            first_moment += one_minus_beta1 * gradient
-            second_moment *= beta2
-            second_moment += one_minus_beta2 * gradient * gradient
-
-            bias_correction1 = np.float32(1.0 - self.beta1**step)
-            bias_correction2 = np.float32(1.0 - self.beta2**step)
-            corrected_first_moment = first_moment / bias_correction1
-            corrected_second_moment = second_moment / bias_correction2
-            denominator = np.sqrt(corrected_second_moment) + epsilon
-            update = learning_rate * corrected_first_moment / denominator
-
-            # Raw ndarray mutation is deliberately outside autograd.
-            parameter.data[...] -= update
+            try:
+                self._update_parameter(
+                    parameter,
+                    gradient,
+                    beta1,
+                    beta2,
+                    one_minus_beta1,
+                    one_minus_beta2,
+                    learning_rate,
+                    epsilon,
+                )
+            finally:
+                if gradient_handle is not None:
+                    gradient_handle.release()

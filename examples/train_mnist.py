@@ -19,7 +19,12 @@ from simplegrad import (
     Sequential,
     Tensor,
     cross_entropy,
+    estimate_peak_memory,
+    format_memory_estimate,
+    get_memory_stats,
     release_graph,
+    reset_peak_memory,
+    set_memory_limit,
 )
 
 
@@ -41,6 +46,13 @@ def parse_args():
         help="Conv2D backend used by every convolution layer (default: patch)",
     )
     parser.add_argument("--learning-rate", type=float, default=1e-3)
+    parser.add_argument(
+        "--memory-limit",
+        type=int,
+        default=None,
+        metavar="BYTES",
+        help="maximum simple-grad live memory in bytes",
+    )
     return parser.parse_args()
 
 
@@ -110,11 +122,11 @@ def train_epoch(model, optimizer, images, labels, batch_size, rng):
         logits = model(inputs)
         loss = cross_entropy(logits, targets)
         loss.backward()
+        release_graph(loss)
         optimizer.step()
 
         loss_sum += float(loss.data) * len(indices)
         correct += int(np.sum(np.argmax(logits.data, axis=1) == targets))
-        release_graph(loss)
 
     return loss_sum / len(images), correct / len(images)
 
@@ -145,6 +157,8 @@ def main():
     args = parse_args()
     if args.epochs <= 0 or args.batch_size <= 0 or args.learning_rate <= 0:
         raise ValueError("epochs, batch_size, and learning_rate must be positive")
+    if args.memory_limit is not None and args.memory_limit < 0:
+        raise ValueError("memory_limit must be non-negative")
 
     train_images, train_labels, test_images, test_labels = load_mnist(
         args.data_dir,
@@ -154,11 +168,35 @@ def main():
     )
 
     np.random.seed(args.seed)
+    if args.memory_limit is not None:
+        set_memory_limit(args.memory_limit)
+        print(f"memory_limit={args.memory_limit:,} bytes", flush=True)
     model = build_model(args.depth, args.width, args.conv_implementation)
+    memory_estimate = estimate_peak_memory(
+        model,
+        args.batch_size,
+        tuple(train_images.shape[1:]),
+    )
+    print(format_memory_estimate(memory_estimate), flush=True)
+    print(
+        "memory breakdown: "
+        f"parameters_bytes={memory_estimate.parameters} "
+        f"gradients_bytes={memory_estimate.gradients} "
+        f"optimizer_state_bytes={memory_estimate.optimizer_state} "
+        "saved_activations_bytes="
+        f"{memory_estimate.activations_saved_for_backward} "
+        f"transient_other_bytes={memory_estimate.transient_other}",
+        flush=True,
+    )
     optimizer = Adam(model.parameters(), lr=args.learning_rate)
     rng = np.random.default_rng(args.seed + 1)
+    reset_peak_memory()
 
-    metrics = {"config": vars(args).copy(), "epochs": []}
+    metrics = {
+        "config": vars(args).copy(),
+        "memory_estimate": memory_estimate.to_dict(),
+        "epochs": [],
+    }
     metrics["config"]["data_dir"] = str(args.data_dir)
     metrics["config"]["output_dir"] = str(args.output_dir)
 
@@ -212,7 +250,20 @@ def main():
     metrics["final_accuracy"] = metrics["epochs"][-1]["test_accuracy"]
     metrics["total_training_seconds"] = total_training_seconds
     metrics["total_process_seconds"] = perf_counter() - process_started
+    measured_memory = get_memory_stats()
+    metrics["memory_measurement"] = measured_memory.to_dict()
     destination = write_metrics(args.output_dir, metrics)
+    print(
+        "measured memory: "
+        f"peak={measured_memory.peak_bytes:,} bytes "
+        f"parameters={measured_memory.at_peak.parameters:,} "
+        f"gradients={measured_memory.at_peak.gradients:,} "
+        f"optimizer_state={measured_memory.at_peak.optimizer_state:,} "
+        "saved_activations="
+        f"{measured_memory.at_peak.activations_saved_for_backward:,} "
+        f"transient_other={measured_memory.at_peak.transient_other:,}",
+        flush=True,
+    )
     print(
         f"total_train_time={metrics['total_training_seconds']:.3f}s "
         f"total_process_time={metrics['total_process_seconds']:.3f}s"
